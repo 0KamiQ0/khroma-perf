@@ -8,6 +8,7 @@ import net.minecraft.ChatFormatting;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.network.chat.Component;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.TicketType;
@@ -22,33 +23,26 @@ import java.util.Locale;
 /**
  * Phase 0 benchmark command: {@code /khromabench}.
  *
- * <p>Two sub-commands, both operating on a square of {@code side x side}
- * chunks (default 32x32 = 1024, the target area from the perf spec):
+ * <p>Sub-commands, all operating on a square of {@code side x side} chunks
+ * (default 32x32 = 1024, the target area from the perf spec):
  *
  * <ul>
- *   <li>{@code total}  &mdash; wall-clock to drive the whole area to
- *       {@link ChunkStatus#FULL}. Directly tests the throughput targets
- *       (vanilla &lt; 5 s, heavy-modded &lt; 15 s).</li>
+ *   <li>{@code parallel} &mdash; <b>true throughput.</b> Adds a full-generation
+ *       ticket for every chunk at once and lets the normal server tick loop
+ *       pipeline the batch across the worker pool, polling each tick until all
+ *       reach {@link ChunkStatus#FULL}. This is the number to compare against
+ *       the 5 s / 15 s targets. The server keeps running meanwhile.</li>
+ *   <li>{@code total} &mdash; serial per-chunk latency: blocks on one chunk at a
+ *       time. Useful as a per-chunk cost probe, but it does <em>not</em>
+ *       represent real load throughput (almost no cross-chunk parallelism).</li>
  *   <li>{@code stages} &mdash; drives the area status-by-status and reports the
- *       wall time of each stage, so we can see what fraction of gen time the
- *       noise/density step (our GPU candidate) actually costs.</li>
+ *       wall time of each stage, for the relative cost split (which is what tells
+ *       us the noise step's share). Also serial.</li>
  * </ul>
  *
- * <p>Both run synchronously on the server thread and will freeze the server for
- * the duration &mdash; that is intentional for a clean measurement, not a
- * design for live play. Generation itself still fans out across the chunk
- * worker pool; we simply block-wait for it.
- *
- * <p>Caveats to keep in mind when reading the numbers:
- * <ul>
- *   <li>{@code stages} brings the <em>entire</em> area to each status before
- *       advancing, so chunks at the area's edge pull in neighbours and slightly
- *       inflate the later stages. Read the interior-dominated totals as a
- *       ballpark split, not a per-chunk truth.</li>
- *   <li>Each invocation jumps to a fresh, far-out origin so it always hits
- *       ungenerated chunks. Those chunks are left loaded/saved far from spawn;
- *       delete the benchmark world periodically if disk grows.</li>
- * </ul>
+ * <p>Each invocation jumps to a fresh, far-out origin so it always hits
+ * ungenerated chunks. Those chunks are left loaded/saved far from spawn; delete
+ * the benchmark world periodically if disk grows.
  */
 public final class BenchCommand {
 
@@ -57,7 +51,7 @@ public final class BenchCommand {
 
     /**
      * Ticket type used by {@code parallel} to request full generation of the
-     * whole area at once. No timeout: we add them, spin the pipeline, remove them.
+     * whole area at once. No timeout: we add them, let the pipeline run, remove them.
      */
     private static final TicketType<ChunkPos> KHROMA_PREGEN =
             TicketType.create("khroma_pregen", Comparator.comparingLong(ChunkPos::toLong));
@@ -77,12 +71,19 @@ public final class BenchCommand {
             ChunkStatus.FULL
     );
 
+    /** The single in-flight parallel run, polled from the server tick. Null when idle. */
+    private static volatile ParallelRun activeRun = null;
+
     private BenchCommand() {
     }
 
     public static void register(CommandDispatcher<CommandSourceStack> dispatcher) {
         dispatcher.register(Commands.literal("khromabench")
                 .requires(src -> src.hasPermission(2))
+                .then(Commands.literal("parallel")
+                        .executes(ctx -> parallel(ctx, 32))
+                        .then(Commands.argument("side", IntegerArgumentType.integer(1, 64))
+                                .executes(ctx -> parallel(ctx, IntegerArgumentType.getInteger(ctx, "side")))))
                 .then(Commands.literal("total")
                         .executes(ctx -> total(ctx, 32))
                         .then(Commands.argument("side", IntegerArgumentType.integer(1, 64))
@@ -90,11 +91,7 @@ public final class BenchCommand {
                 .then(Commands.literal("stages")
                         .executes(ctx -> stages(ctx, 32))
                         .then(Commands.argument("side", IntegerArgumentType.integer(1, 64))
-                                .executes(ctx -> stages(ctx, IntegerArgumentType.getInteger(ctx, "side")))))
-                .then(Commands.literal("parallel")
-                        .executes(ctx -> parallel(ctx, 32))
-                        .then(Commands.argument("side", IntegerArgumentType.integer(1, 64))
-                                .executes(ctx -> parallel(ctx, IntegerArgumentType.getInteger(ctx, "side"))))));
+                                .executes(ctx -> stages(ctx, IntegerArgumentType.getInteger(ctx, "side"))))));
     }
 
     /** Pick a fresh origin far from spawn, striding each run so chunks are virgin. */
@@ -106,6 +103,98 @@ public final class BenchCommand {
         return new ChunkPos(origin, origin);
     }
 
+    // ------------------------------------------------------------------
+    // parallel: true-throughput, tick-driven, non-blocking
+    // ------------------------------------------------------------------
+
+    private static int parallel(CommandContext<CommandSourceStack> ctx, int side) {
+        CommandSourceStack src = ctx.getSource();
+        if (activeRun != null) {
+            src.sendFailure(Component.literal("[KhromaPerf] a parallel bench is already running; wait for it to finish"));
+            return 0;
+        }
+
+        ServerLevel level = src.getLevel();
+        ChunkPos origin = freshOrigin(side);
+        int count = side * side;
+
+        List<ChunkPos> positions = new ArrayList<>(count);
+        for (int dz = 0; dz < side; dz++) {
+            for (int dx = 0; dx < side; dx++) {
+                positions.add(new ChunkPos(origin.x + dx, origin.z + dz));
+            }
+        }
+
+        // radius 0 => ticket level 33 => chunk driven to FULL (non-ticking border).
+        // If a run never completes, bump this to 1.
+        final int ticketRadius = 0;
+        ServerChunkCache chunkSource = level.getChunkSource();
+        for (ChunkPos pos : positions) {
+            chunkSource.addRegionTicket(KHROMA_PREGEN, pos, ticketRadius, pos);
+        }
+
+        long now = System.nanoTime();
+        activeRun = new ParallelRun(level, positions, count, origin, ticketRadius, src, now, now + 300_000_000_000L);
+
+        src.sendSuccess(() -> Component.literal(String.format(Locale.ROOT,
+                "[KhromaPerf] parallel: pipelining %dx%d = %d chunks at %s \u2026 (server keeps running; result follows)",
+                side, side, count, origin)), false);
+        KhromaPerf.LOGGER.info("[KhromaPerf] parallel bench start: {} chunks at {}", count, origin);
+        return 1;
+    }
+
+    /** Called once per server tick from {@link KhromaPerf}. Drives the in-flight run, if any. */
+    public static void serverTick(MinecraftServer server) {
+        ParallelRun run = activeRun;
+        if (run == null || run.level.getServer() != server) {
+            return;
+        }
+
+        ServerChunkCache chunkSource = run.level.getChunkSource();
+        int loaded = 0;
+        for (ChunkPos pos : run.positions) {
+            if (chunkSource.getChunkNow(pos.x, pos.z) != null) {
+                loaded++;
+            }
+        }
+
+        long now = System.nanoTime();
+        boolean done = loaded >= run.count;
+        boolean timedOut = now > run.deadlineNanos;
+        if (!done && !timedOut) {
+            return;
+        }
+
+        long dtMs = (now - run.startNanos) / 1_000_000L;
+        for (ChunkPos pos : run.positions) {
+            chunkSource.removeRegionTicket(KHROMA_PREGEN, pos, run.ticketRadius, pos);
+        }
+        activeRun = null;
+
+        double chunksPerSec = dtMs == 0 ? Double.POSITIVE_INFINITY : loaded / (dtMs / 1000.0);
+        final int loadedF = loaded;
+        final boolean timedOutF = timedOut;
+        String line = String.format(Locale.ROOT,
+                "[KhromaPerf] parallel: %d/%d chunks in %d ms  (%.0f chunks/s)%s",
+                loadedF, run.count, dtMs, chunksPerSec, timedOutF ? "  [TIMED OUT \u2014 try ticketRadius=1]" : "");
+        KhromaPerf.LOGGER.info(line);
+        run.src.sendSuccess(() -> Component.literal(line)
+                .withStyle(timedOutF ? ChatFormatting.RED : ChatFormatting.AQUA), false);
+
+        if (run.count == 1024 && !timedOutF) {
+            String verdict = String.format(Locale.ROOT,
+                    "  budget: vanilla < 5000 ms, heavy-modded < 15000 ms  \u2014 this run: %d ms", dtMs);
+            ChatFormatting colour = dtMs < 5000 ? ChatFormatting.GREEN
+                    : dtMs < 15000 ? ChatFormatting.YELLOW
+                    : ChatFormatting.RED;
+            run.src.sendSuccess(() -> Component.literal(verdict).withStyle(colour), false);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // total: serial per-chunk latency
+    // ------------------------------------------------------------------
+
     private static int total(CommandContext<CommandSourceStack> ctx, int side) {
         CommandSourceStack src = ctx.getSource();
         ServerLevel level = src.getLevel();
@@ -114,7 +203,7 @@ public final class BenchCommand {
         int count = side * side;
 
         src.sendSuccess(() -> Component.literal(String.format(Locale.ROOT,
-                "[KhromaPerf] total: generating %dx%d = %d chunks at %s \u2026 (server pauses until done)",
+                "[KhromaPerf] total (serial): generating %dx%d = %d chunks at %s \u2026 (server pauses until done)",
                 side, side, count, origin)), false);
         KhromaPerf.LOGGER.info("[KhromaPerf] total bench start: {} chunks at {}", count, origin);
 
@@ -130,22 +219,16 @@ public final class BenchCommand {
         double chunksPerSec = dtMs == 0 ? Double.POSITIVE_INFINITY : count / (dtMs / 1000.0);
 
         String line = String.format(Locale.ROOT,
-                "[KhromaPerf] total: %d chunks in %d ms  (%.2f ms/chunk, %.0f chunks/s)",
+                "[KhromaPerf] total (serial): %d chunks in %d ms  (%.2f ms/chunk, %.0f chunks/s)",
                 count, dtMs, msPerChunk, chunksPerSec);
         KhromaPerf.LOGGER.info(line);
         src.sendSuccess(() -> Component.literal(line).withStyle(ChatFormatting.AQUA), false);
-
-        // Flag against the spec's 32x32 budgets (only meaningful at side == 32).
-        if (side == 32) {
-            String verdict = String.format(Locale.ROOT,
-                    "  budget: vanilla < 5000 ms, heavy-modded < 15000 ms  \u2014 this run: %d ms", dtMs);
-            ChatFormatting colour = dtMs < 5000 ? ChatFormatting.GREEN
-                    : dtMs < 15000 ? ChatFormatting.YELLOW
-                    : ChatFormatting.RED;
-            src.sendSuccess(() -> Component.literal(verdict).withStyle(colour), false);
-        }
         return 1;
     }
+
+    // ------------------------------------------------------------------
+    // stages: per-ChunkStatus relative cost split
+    // ------------------------------------------------------------------
 
     private static int stages(CommandContext<CommandSourceStack> ctx, int side) {
         CommandSourceStack src = ctx.getSource();
@@ -182,86 +265,16 @@ public final class BenchCommand {
         return 1;
     }
 
-    /**
-     * True-throughput measurement. Instead of blocking on one chunk at a time,
-     * we add a full-generation ticket for every chunk in the area at once, then
-     * spin the chunk source until they all reach FULL. This lets the worker pool
-     * pipeline the whole batch the way vanilla does during world load — so the
-     * result is comparable to the 5 s / 15 s targets, unlike the serial
-     * {@code total} number.
-     */
-    private static int parallel(CommandContext<CommandSourceStack> ctx, int side) {
-        CommandSourceStack src = ctx.getSource();
-        ServerLevel level = src.getLevel();
-        ServerChunkCache chunkSource = level.getChunkSource();
-        ChunkPos origin = freshOrigin(side);
-        int count = side * side;
-
-        List<ChunkPos> positions = new ArrayList<>(count);
-        for (int dz = 0; dz < side; dz++) {
-            for (int dx = 0; dx < side; dx++) {
-                positions.add(new ChunkPos(origin.x + dx, origin.z + dz));
-            }
-        }
-
-        src.sendSuccess(() -> Component.literal(String.format(Locale.ROOT,
-                "[KhromaPerf] parallel: pipelining %dx%d = %d chunks at %s \u2026 (server pauses until done)",
-                side, side, count, origin)), false);
-        KhromaPerf.LOGGER.info("[KhromaPerf] parallel bench start: {} chunks at {}", count, origin);
-
-        // radius 0 => ticket level 33 => chunk is driven to FULL (non-ticking border).
-        // If a run never completes (loaded < count at timeout), bump this to 1.
-        final int ticketRadius = 0;
-
-        long t0 = System.nanoTime();
-        for (ChunkPos pos : positions) {
-            chunkSource.addRegionTicket(KHROMA_PREGEN, pos, ticketRadius, pos);
-        }
-
-        long deadlineNanos = t0 + 300_000_000_000L; // 300 s safety cap
-        int loaded = 0;
-        boolean timedOut = false;
-        while (loaded < count) {
-            // Drive the chunk system: process worker results, advance statuses.
-            chunkSource.tick(() -> true, false);
-
-            loaded = 0;
-            for (ChunkPos pos : positions) {
-                if (chunkSource.getChunkNow(pos.x, pos.z) != null) {
-                    loaded++;
-                }
-            }
-            if (System.nanoTime() > deadlineNanos) {
-                timedOut = true;
-                break;
-            }
-            Thread.onSpinWait();
-        }
-        long dtMs = (System.nanoTime() - t0) / 1_000_000L;
-
-        // Release the tickets so the area can unload.
-        for (ChunkPos pos : positions) {
-            chunkSource.removeRegionTicket(KHROMA_PREGEN, pos, ticketRadius, pos);
-        }
-
-        double chunksPerSec = dtMs == 0 ? Double.POSITIVE_INFINITY : loaded / (dtMs / 1000.0);
-        final int loadedF = loaded;
-        final boolean timedOutF = timedOut;
-        String line = String.format(Locale.ROOT,
-                "[KhromaPerf] parallel: %d/%d chunks in %d ms  (%.0f chunks/s)%s",
-                loadedF, count, dtMs, chunksPerSec, timedOutF ? "  [TIMED OUT \u2014 try ticketRadius=1]" : "");
-        KhromaPerf.LOGGER.info(line);
-        src.sendSuccess(() -> Component.literal(line)
-                .withStyle(timedOutF ? ChatFormatting.RED : ChatFormatting.AQUA), false);
-
-        if (side == 32 && !timedOut) {
-            String verdict = String.format(Locale.ROOT,
-                    "  budget: vanilla < 5000 ms, heavy-modded < 15000 ms  \u2014 this run: %d ms", dtMs);
-            ChatFormatting colour = dtMs < 5000 ? ChatFormatting.GREEN
-                    : dtMs < 15000 ? ChatFormatting.YELLOW
-                    : ChatFormatting.RED;
-            src.sendSuccess(() -> Component.literal(verdict).withStyle(colour), false);
-        }
-        return 1;
+    /** State for one in-flight {@code parallel} run, polled from the server tick. */
+    private record ParallelRun(
+            ServerLevel level,
+            List<ChunkPos> positions,
+            int count,
+            ChunkPos origin,
+            int ticketRadius,
+            CommandSourceStack src,
+            long startNanos,
+            long deadlineNanos
+    ) {
     }
 }

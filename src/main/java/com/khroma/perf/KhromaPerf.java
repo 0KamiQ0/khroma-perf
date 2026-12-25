@@ -6,6 +6,7 @@ import net.neoforged.bus.api.IEventBus;
 import net.neoforged.fml.common.Mod;
 import net.neoforged.neoforge.common.NeoForge;
 import net.neoforged.neoforge.event.RegisterCommandsEvent;
+import net.neoforged.neoforge.event.tick.ServerTickEvent;
 import org.slf4j.Logger;
 
 /**
@@ -26,12 +27,17 @@ public final class KhromaPerf {
     public static final Logger LOGGER = LogUtils.getLogger();
 
     public KhromaPerf(IEventBus modEventBus) {
-        // Commands live on the game event bus, not the mod event bus.
+        // Commands and ticks live on the game event bus, not the mod event bus.
         NeoForge.EVENT_BUS.addListener(this::onRegisterCommands);
+        NeoForge.EVENT_BUS.addListener(this::onServerTickPost);
         LOGGER.info("[KhromaPerf] loaded \u2014 GPU chunkgen research harness (phase 0: benchmarking)");
     }
 
     private void onRegisterCommands(RegisterCommandsEvent event) {
         BenchCommand.register(event.getDispatcher());
+    }
+
+    private void onServerTickPost(ServerTickEvent.Post event) {
+        BenchCommand.serverTick(event.getServer());
     }
 }
