@@ -35,13 +35,17 @@ In-game commands (op level 2 / singleplayer):
 
 `parallel` is the one to compare against the performance targets: it adds a
 full-generation ticket for every chunk at once and lets the worker pool
-pipeline the batch, like real world load. `total` deliberately runs one chunk
-at a time, so it measures single-chunk latency (useful, but not throughput).
-`stages` is for the relative cost split between generation stages.
+pipeline the batch, like real world load. It reports total time, chunks/s,
+chunks/tick, and a **critical-path timeline** — the cumulative time until the
+whole area clears each `ChunkStatus` — which shows whether the noise step is on
+the parallel critical path or hidden behind serialized stages. `total`
+deliberately runs one chunk at a time (single-chunk latency, not throughput).
+`stages` is the per-stage CPU cost split under serial generation.
 
-Each run jumps to a fresh, far-out origin so it always hits ungenerated chunks.
-The run **freezes the server** while it measures — intentional, for clean
-numbers. Results print in chat and to the log.
+Each run jumps to a random far-out origin so it always hits ungenerated chunks,
+even across relaunches. `total`/`stages` **freeze the server** while measuring
+(serial, intentional); `parallel` keeps the server ticking and prints its
+result a few seconds later. Results print in chat and to the log.
 
 ## Building
 

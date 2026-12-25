@@ -75,6 +75,9 @@ public final class BenchCommand {
     /** Server ticks elapsed for the in-flight run (chunks/tick throttle diagnostic). */
     private static int activeRunTicks = 0;
 
+    /** Index into {@link #STAGES} of the lowest stage the whole area has not yet cleared. */
+    private static int profileCursor = 0;
+
     private BenchCommand() {
     }
 
@@ -142,7 +145,11 @@ public final class BenchCommand {
 
         long now = System.nanoTime();
         activeRunTicks = 0;
-        activeRun = new ParallelRun(level, positions, count, origin, ticketRadius, src, now, now + 300_000_000_000L);
+        profileCursor = 0;
+        long[] statusDoneNanos = new long[STAGES.size()];
+        java.util.Arrays.fill(statusDoneNanos, -1L);
+        activeRun = new ParallelRun(level, positions, count, origin, ticketRadius, src,
+                now, now + 300_000_000_000L, statusDoneNanos);
 
         src.sendSuccess(() -> Component.literal(String.format(Locale.ROOT,
                 "[KhromaPerf] parallel: pipelining %dx%d = %d chunks at %s \u2026 (server keeps running; result follows)",
@@ -160,20 +167,44 @@ public final class BenchCommand {
         activeRunTicks++;
 
         ServerChunkCache chunkSource = run.level.getChunkSource();
+        long now = System.nanoTime();
+
+        // Advance the stage timeline: record when the whole area first clears
+        // each status, in order. getChunk(..., status, false) is a pure query
+        // (no generation) that returns the chunk iff it is already at >= status;
+        // FULL is checked via getChunkNow for consistency with completion.
+        while (profileCursor < STAGES.size()) {
+            ChunkStatus stage = STAGES.get(profileCursor);
+            boolean isFull = stage == ChunkStatus.FULL;
+            int reached = 0;
+            for (ChunkPos pos : run.positions) {
+                boolean has = isFull
+                        ? chunkSource.getChunkNow(pos.x, pos.z) != null
+                        : chunkSource.getChunk(pos.x, pos.z, stage, false) != null;
+                if (has) {
+                    reached++;
+                }
+            }
+            if (reached >= run.count) {
+                run.statusDoneNanos[profileCursor] = now;
+                profileCursor++;
+            } else {
+                break;
+            }
+        }
+
+        boolean done = profileCursor >= STAGES.size();
+        boolean timedOut = now > run.deadlineNanos;
+        if (!done && !timedOut) {
+            return;
+        }
+
         int loaded = 0;
         for (ChunkPos pos : run.positions) {
             if (chunkSource.getChunkNow(pos.x, pos.z) != null) {
                 loaded++;
             }
         }
-
-        long now = System.nanoTime();
-        boolean done = loaded >= run.count;
-        boolean timedOut = now > run.deadlineNanos;
-        if (!done && !timedOut) {
-            return;
-        }
-
         long dtMs = (now - run.startNanos) / 1_000_000L;
         for (ChunkPos pos : run.positions) {
             chunkSource.removeRegionTicket(KHROMA_PREGEN, pos, run.ticketRadius, pos);
@@ -183,19 +214,35 @@ public final class BenchCommand {
         int ticks = activeRunTicks;
         double chunksPerSec = dtMs == 0 ? Double.POSITIVE_INFINITY : loaded / (dtMs / 1000.0);
         double chunksPerTick = ticks == 0 ? Double.POSITIVE_INFINITY : loaded / (double) ticks;
-        final int loadedF = loaded;
         final boolean timedOutF = timedOut;
-        String line = String.format(Locale.ROOT,
-                "[KhromaPerf] parallel: %d/%d chunks in %d ms  (%.0f chunks/s, %d ticks, %.1f chunks/tick)%s",
-                loadedF, run.count, dtMs, chunksPerSec, ticks, chunksPerTick,
-                timedOutF ? "  [TIMED OUT \u2014 try ticketRadius=1]" : "");
-        KhromaPerf.LOGGER.info(line);
-        run.src.sendSuccess(() -> Component.literal(line)
+
+        StringBuilder sb = new StringBuilder();
+        sb.append(String.format(Locale.ROOT,
+                "[KhromaPerf] parallel: %d/%d chunks in %d ms  (%.0f chunks/s, %d ticks, %.1f chunks/tick)%s%n",
+                loaded, run.count, dtMs, chunksPerSec, ticks, chunksPerTick,
+                timedOutF ? "  [TIMED OUT \u2014 try ticketRadius=1]" : ""));
+        sb.append("  critical-path timeline (cumulative time until whole area clears each stage):\n");
+        long prevNanos = run.startNanos;
+        for (int i = 0; i < STAGES.size(); i++) {
+            long t = run.statusDoneNanos[i];
+            if (t < 0) {
+                sb.append(String.format(Locale.ROOT, "    %-22s      (not reached)%n", STAGES.get(i)));
+            } else {
+                long cum = (t - run.startNanos) / 1_000_000L;
+                long delta = (t - prevNanos) / 1_000_000L;
+                sb.append(String.format(Locale.ROOT, "    %-22s %7d ms   (+%d ms)%n", STAGES.get(i), cum, delta));
+                prevNanos = t;
+            }
+        }
+
+        String out = sb.toString();
+        KhromaPerf.LOGGER.info("\n{}", out);
+        run.src.sendSuccess(() -> Component.literal(out)
                 .withStyle(timedOutF ? ChatFormatting.RED : ChatFormatting.AQUA), false);
 
         if (run.count == 1024 && !timedOutF) {
             String verdict = String.format(Locale.ROOT,
-                    "  budget: vanilla < 5000 ms, heavy-modded < 15000 ms  \u2014 this run: %d ms", dtMs);
+                    "  budget: vanilla < 5000 ms, heavy-modded < 15000 ms \u2014 this run: %d ms", dtMs);
             ChatFormatting colour = dtMs < 5000 ? ChatFormatting.GREEN
                     : dtMs < 15000 ? ChatFormatting.YELLOW
                     : ChatFormatting.RED;
@@ -277,7 +324,12 @@ public final class BenchCommand {
         return 1;
     }
 
-    /** State for one in-flight {@code parallel} run, polled from the server tick. */
+    /**
+     * State for one in-flight {@code parallel} run, polled from the server tick.
+     * {@code statusDoneNanos[i]} is the {@link System#nanoTime()} at which the
+     * whole area first reached {@code STAGES.get(i)} (-1 until then), giving the
+     * critical-path timeline across stages.
+     */
     private record ParallelRun(
             ServerLevel level,
             List<ChunkPos> positions,
@@ -286,7 +338,8 @@ public final class BenchCommand {
             int ticketRadius,
             CommandSourceStack src,
             long startNanos,
-            long deadlineNanos
+            long deadlineNanos,
+            long[] statusDoneNanos
     ) {
     }
 }
