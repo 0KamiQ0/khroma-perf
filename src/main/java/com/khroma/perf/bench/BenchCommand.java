@@ -19,6 +19,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.ThreadLocalRandom;
 
 /**
  * Phase 0 benchmark command: {@code /khromabench}.
@@ -46,9 +47,6 @@ import java.util.Locale;
  */
 public final class BenchCommand {
 
-    /** Advanced each run so successive benchmarks always land on virgin chunks. */
-    private static int runCounter = 0;
-
     /**
      * Ticket type used by {@code parallel} to request full generation of the
      * whole area at once. No timeout: we add them, let the pipeline run, remove them.
@@ -74,6 +72,9 @@ public final class BenchCommand {
     /** The single in-flight parallel run, polled from the server tick. Null when idle. */
     private static volatile ParallelRun activeRun = null;
 
+    /** Server ticks elapsed for the in-flight run (chunks/tick throttle diagnostic). */
+    private static int activeRunTicks = 0;
+
     private BenchCommand() {
     }
 
@@ -94,13 +95,19 @@ public final class BenchCommand {
                                 .executes(ctx -> stages(ctx, IntegerArgumentType.getInteger(ctx, "side"))))));
     }
 
-    /** Pick a fresh origin far from spawn, striding each run so chunks are virgin. */
+    /**
+     * Pick a random far-out origin so every run hits virgin chunks &mdash; even
+     * across relaunches and persistent saves. (The old fixed-stride scheme reset
+     * with the JVM, so a new session re-used coordinates a previous session had
+     * already generated into the save, turning a generation benchmark into a
+     * load benchmark.) Reproducible terrain for A/B parity testing comes later;
+     * for throughput we just want untouched ground.
+     */
     private static ChunkPos freshOrigin(int side) {
-        final int base = 150_000;            // ~2.4M blocks out
-        final int stride = side + 8;
-        int origin = base + runCounter * stride;
-        runCounter++;
-        return new ChunkPos(origin, origin);
+        ThreadLocalRandom rng = ThreadLocalRandom.current();
+        int x = 200_000 + rng.nextInt(1_000_000);
+        int z = 200_000 + rng.nextInt(1_000_000);
+        return new ChunkPos(x, z);
     }
 
     // ------------------------------------------------------------------
@@ -134,6 +141,7 @@ public final class BenchCommand {
         }
 
         long now = System.nanoTime();
+        activeRunTicks = 0;
         activeRun = new ParallelRun(level, positions, count, origin, ticketRadius, src, now, now + 300_000_000_000L);
 
         src.sendSuccess(() -> Component.literal(String.format(Locale.ROOT,
@@ -149,6 +157,7 @@ public final class BenchCommand {
         if (run == null || run.level.getServer() != server) {
             return;
         }
+        activeRunTicks++;
 
         ServerChunkCache chunkSource = run.level.getChunkSource();
         int loaded = 0;
@@ -171,12 +180,15 @@ public final class BenchCommand {
         }
         activeRun = null;
 
+        int ticks = activeRunTicks;
         double chunksPerSec = dtMs == 0 ? Double.POSITIVE_INFINITY : loaded / (dtMs / 1000.0);
+        double chunksPerTick = ticks == 0 ? Double.POSITIVE_INFINITY : loaded / (double) ticks;
         final int loadedF = loaded;
         final boolean timedOutF = timedOut;
         String line = String.format(Locale.ROOT,
-                "[KhromaPerf] parallel: %d/%d chunks in %d ms  (%.0f chunks/s)%s",
-                loadedF, run.count, dtMs, chunksPerSec, timedOutF ? "  [TIMED OUT \u2014 try ticketRadius=1]" : "");
+                "[KhromaPerf] parallel: %d/%d chunks in %d ms  (%.0f chunks/s, %d ticks, %.1f chunks/tick)%s",
+                loadedF, run.count, dtMs, chunksPerSec, ticks, chunksPerTick,
+                timedOutF ? "  [TIMED OUT \u2014 try ticketRadius=1]" : "");
         KhromaPerf.LOGGER.info(line);
         run.src.sendSuccess(() -> Component.literal(line)
                 .withStyle(timedOutF ? ChatFormatting.RED : ChatFormatting.AQUA), false);
