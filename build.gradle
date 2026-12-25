@@ -1,0 +1,81 @@
+plugins {
+    id 'java'
+    // ModDevGradle 2.x is the current recommended NeoForge dev tooling.
+    // Verify latest at https://projects.neoforged.net/neoforged/ModDevGradle
+    id 'net.neoforged.moddev' version '2.0.72'
+}
+
+version = "${mod_version}"
+group = "${mod_group_id}"
+
+base {
+    archivesName = "${mod_id}-${minecraft_version}"
+}
+
+java {
+    toolchain.languageVersion = JavaLanguageVersion.of(21)
+}
+
+repositories {
+    mavenCentral()
+}
+
+neoForge {
+    version = "${neo_version}"
+
+    parchment {
+        minecraftVersion = "${parchment_minecraft}"
+        mappingsVersion = "${parchment_mappings}"
+    }
+
+    // The mixin config we ship (empty for now; Phase 2+ populates it).
+    // Declaring it here wires it for both dev runs and the packaged jar.
+    validateAccessTransformers = true
+
+    runs {
+        client {
+            client()
+            // A heap large enough to pregenerate a 32x32 area without GC noise
+            // polluting the benchmark numbers.
+            jvmArguments.addAll('-Xmx4G')
+        }
+        server {
+            server()
+            jvmArguments.addAll('-Xmx4G')
+        }
+    }
+
+    mods {
+        "${mod_id}" {
+            sourceSet sourceSets.main
+        }
+    }
+}
+
+// Expand ${...} placeholders in neoforge.mods.toml and pack.mcmeta.
+var generateModMetadata = tasks.register('generateModMetadata', ProcessResources) {
+    var replaceProperties = [
+            minecraft_version      : minecraft_version,
+            minecraft_version_range: minecraft_version_range,
+            neo_version            : neo_version,
+            neo_version_range      : neo_version_range,
+            loader_version_range   : loader_version_range,
+            mod_id                 : mod_id,
+            mod_name               : mod_name,
+            mod_version            : mod_version,
+            mod_authors            : mod_authors,
+            mod_license            : mod_license,
+            mod_description        : mod_description,
+    ]
+    inputs.properties replaceProperties
+    expand replaceProperties
+    from "src/main/templates"
+    into "build/generated/sources/modMetadata"
+}
+
+sourceSets.main.resources.srcDir generateModMetadata
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.release = 21
+}

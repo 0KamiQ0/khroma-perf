@@ -1,0 +1,26 @@
+# Gradle
+.gradle/
+build/
+out/
+
+# NeoForge dev runs
+run/
+runs/
+*.log
+
+# IntelliJ
+.idea/
+*.iml
+*.ipr
+*.iws
+
+# Eclipse / VS Code
+.classpath
+.project
+.settings/
+.vscode/
+bin/
+
+# OS
+.DS_Store
+Thumbs.db
