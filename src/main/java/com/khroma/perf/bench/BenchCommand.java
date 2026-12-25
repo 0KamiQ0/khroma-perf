@@ -10,9 +10,12 @@ import net.minecraft.commands.Commands;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.TicketType;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 
@@ -52,6 +55,13 @@ public final class BenchCommand {
     /** Advanced each run so successive benchmarks always land on virgin chunks. */
     private static int runCounter = 0;
 
+    /**
+     * Ticket type used by {@code parallel} to request full generation of the
+     * whole area at once. No timeout: we add them, spin the pipeline, remove them.
+     */
+    private static final TicketType<ChunkPos> KHROMA_PREGEN =
+            TicketType.create("khroma_pregen", Comparator.comparingLong(ChunkPos::toLong));
+
     /** Chunk-generation stages in dependency order (1.21.1). */
     private static final List<ChunkStatus> STAGES = List.of(
             ChunkStatus.STRUCTURE_STARTS,
@@ -80,7 +90,11 @@ public final class BenchCommand {
                 .then(Commands.literal("stages")
                         .executes(ctx -> stages(ctx, 32))
                         .then(Commands.argument("side", IntegerArgumentType.integer(1, 64))
-                                .executes(ctx -> stages(ctx, IntegerArgumentType.getInteger(ctx, "side"))))));
+                                .executes(ctx -> stages(ctx, IntegerArgumentType.getInteger(ctx, "side")))))
+                .then(Commands.literal("parallel")
+                        .executes(ctx -> parallel(ctx, 32))
+                        .then(Commands.argument("side", IntegerArgumentType.integer(1, 64))
+                                .executes(ctx -> parallel(ctx, IntegerArgumentType.getInteger(ctx, "side"))))));
     }
 
     /** Pick a fresh origin far from spawn, striding each run so chunks are virgin. */
@@ -165,6 +179,89 @@ public final class BenchCommand {
         String out = report.toString();
         KhromaPerf.LOGGER.info("\n{}", out);
         src.sendSuccess(() -> Component.literal(out).withStyle(ChatFormatting.AQUA), false);
+        return 1;
+    }
+
+    /**
+     * True-throughput measurement. Instead of blocking on one chunk at a time,
+     * we add a full-generation ticket for every chunk in the area at once, then
+     * spin the chunk source until they all reach FULL. This lets the worker pool
+     * pipeline the whole batch the way vanilla does during world load — so the
+     * result is comparable to the 5 s / 15 s targets, unlike the serial
+     * {@code total} number.
+     */
+    private static int parallel(CommandContext<CommandSourceStack> ctx, int side) {
+        CommandSourceStack src = ctx.getSource();
+        ServerLevel level = src.getLevel();
+        ServerChunkCache chunkSource = level.getChunkSource();
+        ChunkPos origin = freshOrigin(side);
+        int count = side * side;
+
+        List<ChunkPos> positions = new ArrayList<>(count);
+        for (int dz = 0; dz < side; dz++) {
+            for (int dx = 0; dx < side; dx++) {
+                positions.add(new ChunkPos(origin.x + dx, origin.z + dz));
+            }
+        }
+
+        src.sendSuccess(() -> Component.literal(String.format(Locale.ROOT,
+                "[KhromaPerf] parallel: pipelining %dx%d = %d chunks at %s \u2026 (server pauses until done)",
+                side, side, count, origin)), false);
+        KhromaPerf.LOGGER.info("[KhromaPerf] parallel bench start: {} chunks at {}", count, origin);
+
+        // radius 0 => ticket level 33 => chunk is driven to FULL (non-ticking border).
+        // If a run never completes (loaded < count at timeout), bump this to 1.
+        final int ticketRadius = 0;
+
+        long t0 = System.nanoTime();
+        for (ChunkPos pos : positions) {
+            chunkSource.addRegionTicket(KHROMA_PREGEN, pos, ticketRadius, pos);
+        }
+
+        long deadlineNanos = t0 + 300_000_000_000L; // 300 s safety cap
+        int loaded = 0;
+        boolean timedOut = false;
+        while (loaded < count) {
+            // Drive the chunk system: process worker results, advance statuses.
+            chunkSource.tick(() -> true, false);
+
+            loaded = 0;
+            for (ChunkPos pos : positions) {
+                if (chunkSource.getChunkNow(pos.x, pos.z) != null) {
+                    loaded++;
+                }
+            }
+            if (System.nanoTime() > deadlineNanos) {
+                timedOut = true;
+                break;
+            }
+            Thread.onSpinWait();
+        }
+        long dtMs = (System.nanoTime() - t0) / 1_000_000L;
+
+        // Release the tickets so the area can unload.
+        for (ChunkPos pos : positions) {
+            chunkSource.removeRegionTicket(KHROMA_PREGEN, pos, ticketRadius, pos);
+        }
+
+        double chunksPerSec = dtMs == 0 ? Double.POSITIVE_INFINITY : loaded / (dtMs / 1000.0);
+        final int loadedF = loaded;
+        final boolean timedOutF = timedOut;
+        String line = String.format(Locale.ROOT,
+                "[KhromaPerf] parallel: %d/%d chunks in %d ms  (%.0f chunks/s)%s",
+                loadedF, count, dtMs, chunksPerSec, timedOutF ? "  [TIMED OUT \u2014 try ticketRadius=1]" : "");
+        KhromaPerf.LOGGER.info(line);
+        src.sendSuccess(() -> Component.literal(line)
+                .withStyle(timedOutF ? ChatFormatting.RED : ChatFormatting.AQUA), false);
+
+        if (side == 32 && !timedOut) {
+            String verdict = String.format(Locale.ROOT,
+                    "  budget: vanilla < 5000 ms, heavy-modded < 15000 ms  \u2014 this run: %d ms", dtMs);
+            ChatFormatting colour = dtMs < 5000 ? ChatFormatting.GREEN
+                    : dtMs < 15000 ? ChatFormatting.YELLOW
+                    : ChatFormatting.RED;
+            src.sendSuccess(() -> Component.literal(verdict).withStyle(colour), false);
+        }
         return 1;
     }
 }

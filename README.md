@@ -25,11 +25,19 @@ time, so we know how much of the budget the noise step actually owns.
 In-game commands (op level 2 / singleplayer):
 
 ```
-/khromabench total          # time a fresh 32x32 area to FULL (throughput)
-/khromabench total <side>   # same, custom side length (1..64)
-/khromabench stages         # per-ChunkStatus wall-time breakdown
+/khromabench parallel       # TRUE throughput: pipeline a fresh 32x32 area to FULL
+/khromabench parallel <side>#   (ticket-based; comparable to the 5s/15s targets)
+/khromabench stages         # per-ChunkStatus wall-time breakdown (relative costs)
 /khromabench stages <side>
+/khromabench total          # serial per-chunk latency to FULL (one at a time)
+/khromabench total <side>   #   NOTE: serial — overstates real load time
 ```
+
+`parallel` is the one to compare against the performance targets: it adds a
+full-generation ticket for every chunk at once and lets the worker pool
+pipeline the batch, like real world load. `total` deliberately runs one chunk
+at a time, so it measures single-chunk latency (useful, but not throughput).
+`stages` is for the relative cost split between generation stages.
 
 Each run jumps to a fresh, far-out origin so it always hits ungenerated chunks.
 The run **freezes the server** while it measures — intentional, for clean
