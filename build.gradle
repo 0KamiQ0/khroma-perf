@@ -28,20 +28,16 @@ neoForge {
         mappingsVersion = "${parchment_mappings}"
     }
 
-    // The mixin config we ship (empty for now; Phase 2+ populates it).
-    // Declaring it here wires it for both dev runs and the packaged jar.
-    validateAccessTransformers = true
-
     runs {
         client {
             client()
             // A heap large enough to pregenerate a 32x32 area without GC noise
             // polluting the benchmark numbers.
-            jvmArguments.addAll('-Xmx4G')
+            jvmArguments.add('-Xmx4G')
         }
         server {
             server()
-            jvmArguments.addAll('-Xmx4G')
+            jvmArguments.add('-Xmx4G')
         }
     }
 
